@@ -3,6 +3,7 @@
 A minimalist, zero-dependency side-pane **Scratchpad + Prompt Clipboard** MCP App plugin for Antigravity.
 
 - **Repository**: https://github.com/zxj0302/scratchpad-plugin
+- **Support / Issues**: https://github.com/zxj0302/scratchpad-plugin/issues
 
 ## Features
 
@@ -27,6 +28,24 @@ agy plugin install ./scratchpad-plugin
 
 Or copy the plugin folder into `~/.gemini/config/plugins/scratchpad/`.
 
+## MCP Tools
+
+| Tool | Visibility | Purpose |
+| --- | --- | --- |
+| `open_scratchpad` | Model & UI (`aux_pane`, `global`) | Opens the side-pane or full-page Scratchpad & Clipboard view. |
+| `read_scratchpad` | Model | Reads the current Markdown content from `scratchpad.md`. |
+| `append_scratchpad` | Model | Appends to or replaces the scratchpad content (`mode: "append" \| "replace"`). |
+| `list_clips` | Model | Lists saved clipboard snippets and pinned prompts. |
+| `save_clip` | Model | Saves a new snippet or prompt to `clips.json`. |
+
+*(Internal app-only tools `app_load_note`, `app_save_note`, `app_save_clips`, and `app_mutate_clip` have `visibility: ["app"]` and are restricted to the sandboxed UI view.)*
+
+## Data & Privacy
+
+- **100% Local Storage**: Notes (`scratchpad.md`) and clipboard snippets (`clips.json`) are stored strictly on your local disk under `${PLUGIN_DATA}` (never inside the workspace or read-only plugin directory).
+- **Safe Persistence**: All writes are serialized and atomic (temp-file + rename), with automatic `.corrupt.<timestamp>.bak` backups if `clips.json` is ever malformed.
+- **Zero Telemetry & Zero Network Calls**: The MCP server runs purely over local `stdio`, and the self-contained UI (`dist/app.html`) makes zero external network requests and requires no custom CSP relaxations.
+
 ## Development
 
 ```bash
@@ -36,6 +55,11 @@ npm run validate   # Validates plugin.json, mcp_config.json, and bundle rules
 npm test           # Runs zero-dependency server integration tests
 ```
 
+## Support & License
+
+- **Bug Reports & Support**: Please open an issue at https://github.com/zxj0302/scratchpad-plugin/issues.
+- **License**: [MIT](./LICENSE)
+
 ---
 
 ### 简体中文简介
@@ -44,3 +68,4 @@ npm test           # Runs zero-dependency server integration tests
 - **上半部分「草稿纸」**：随手记录想法，本地自动保存为 `scratchpad.md`，支持一键附加到对话、复制、两步清空与即时撤销。
 - **下半部分「粘贴板」**：保存常用文本或 Prompt，支持置顶、搜索筛选、点击复制、插入草稿纸、**一键发送**与**附给对话**。
 - **界面语言自适应**：根据 Antigravity 宿主语言自动切换中/英文界面，并自动适配深浅色主题。
+- **纯本地与零外联**：所有数据仅保存在本地 `${PLUGIN_DATA}` 目录，无任何外部网络请求或遥测。
