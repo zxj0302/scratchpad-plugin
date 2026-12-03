@@ -1,0 +1,19 @@
+{
+  "name": "scratchpad-antigravity-plugin",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimalist side-pane scratchpad and reusable prompt clipboard plugin for Antigravity.",
+  "scripts": {
+    "build": "node build/build.mjs",
+    "test": "node test/server.test.mjs",
+    "validate": "node test/validate-manifest.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

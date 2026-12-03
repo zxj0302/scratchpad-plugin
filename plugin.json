@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "scratchpad",
+  "displayName": "Scratchpad",
+  "version": "1.0.0",
+  "description": "Minimalist side-pane scratchpad and reusable prompt clipboard with instant local auto-save, one-click send, and conversation context attachment.",
+  "logo": "assets/logo.svg",
+  "author": "zxj0302",
+  "homepage": "https://github.com/zxj0302/scratchpad-plugin#readme",
+  "repository": "https://github.com/zxj0302/scratchpad-plugin",
+  "license": "MIT",
+  "keywords": ["scratchpad", "notepad", "notes", "clipboard", "prompts", "snippets"],
+  "suggestedPrompts": [
+    "Open the side-pane scratchpad and prompt clipboard",
+    "Save this prompt to my clipboard panel for reuse",
+    "Read my scratchpad notes and organize them into key takeaways"
+  ]
+}

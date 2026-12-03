@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Scratchpad</title>
+    <!-- INLINE_STYLE -->
+  </head>
+  <body>
+    <main class="shell" id="shell">
+      <section class="pane pane-top" id="top-pane" aria-label="Scratchpad">
+        <header class="toolbar">
+          <div class="status-group">
+            <span id="pad-pane-title" class="pane-title">Scratchpad</span>
+            <span id="status-pill" class="status-pill" data-state="idle" aria-live="polite">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="status-text">Loading…</span>
+            </span>
+            <button id="undo-btn" type="button" class="btn-inline" hidden>Undo</button>
+            <span id="char-count" class="char-count">0 chars</span>
+          </div>
+          <div class="actions">
+            <button id="attach-btn" type="button" class="btn" hidden>Attach</button>
+            <button id="copy-btn" type="button" class="btn">Copy</button>
+            <button id="clear-btn" type="button" class="btn btn-danger">Clear</button>
+          </div>
+        </header>
+        <label id="pad-label" for="pad" class="visually-hidden">Scratchpad content</label>
+        <textarea
+          id="pad"
+          class="pad"
+          spellcheck="false"
+          placeholder="Jot anything down… Auto-saved locally"
+        ></textarea>
+      </section>
+
+      <div
+        id="splitter"
+        class="splitter"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize scratchpad and clipboard"
+        aria-valuemin="20"
+        aria-valuemax="82"
+        aria-valuenow="54"
+        tabindex="0"
+      >
+        <span class="splitter-grip" aria-hidden="true"></span>
+      </div>
+
+      <section class="pane pane-bottom" id="bottom-pane" aria-label="Clipboard">
+        <header class="toolbar toolbar-bottom">
+          <div class="status-group">
+            <button
+              id="toggle-clips-btn"
+              type="button"
+              class="collapse-btn"
+              aria-expanded="true"
+              aria-controls="clips-body"
+            >
+              <span class="chevron" aria-hidden="true">▾</span>
+              <span id="clips-pane-title" class="pane-title">Clipboard</span>
+              <span id="clips-count" class="badge">0</span>
+            </button>
+          </div>
+          <div class="actions">
+            <button id="add-clip-btn" type="button" class="btn btn-accent">+ New</button>
+          </div>
+        </header>
+
+        <div id="clips-body" class="clips-body">
+          <div id="clip-search-wrap" class="clip-search-wrap" hidden>
+            <label id="clip-search-label" for="clip-search" class="visually-hidden">Filter snippets or prompts</label>
+            <input
+              id="clip-search"
+              class="clip-search"
+              type="search"
+              placeholder="Filter snippets or prompts…"
+            />
+          </div>
+
+          <form id="clip-editor" class="clip-editor" hidden>
+            <label id="clip-title-label" for="clip-title-input" class="visually-hidden">Title (optional)</label>
+            <input
+              id="clip-title-input"
+              class="clip-input"
+              type="text"
+              placeholder="Title (optional, defaults to first line)"
+              maxlength="120"
+            />
+            <label id="clip-content-label" for="clip-content-input" class="visually-hidden">Snippet or prompt content</label>
+            <textarea
+              id="clip-content-input"
+              class="clip-textarea"
+              rows="3"
+              spellcheck="false"
+              placeholder="Enter snippet or prompt… (Cmd/Ctrl+Enter to save)"
+            ></textarea>
+            <div class="clip-editor-actions">
+              <span id="clip-editor-hint" class="clip-editor-hint"></span>
+              <div class="actions">
+                <button id="cancel-clip-btn" type="button" class="btn">Cancel</button>
+                <button id="save-clip-btn" type="submit" class="btn btn-primary">Save</button>
+              </div>
+            </div>
+          </form>
+
+          <div id="clips-list" class="clips-list" role="list"></div>
+        </div>
+      </section>
+    </main>
+    <!-- INLINE_SCRIPT -->
+  </body>
+</html>
