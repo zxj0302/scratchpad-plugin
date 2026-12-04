@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "scratchpad",
   "displayName": "Scratchpad",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Minimalist side-pane scratchpad and reusable prompt clipboard with instant local auto-save, one-click send, and conversation context attachment.",
   "logo": "assets/logo.svg",
   "author": "zxj0302",

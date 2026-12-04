@@ -21,11 +21,23 @@
             <span id="char-count" class="char-count">0 chars</span>
           </div>
           <div class="actions">
+            <button id="refresh-btn" type="button" class="btn btn-icon" aria-label="Refresh" title="Refresh">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.75v2.75h-2.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
             <button id="attach-btn" type="button" class="btn" hidden>Attach</button>
             <button id="copy-btn" type="button" class="btn">Copy</button>
             <button id="clear-btn" type="button" class="btn btn-danger">Clear</button>
           </div>
         </header>
+        <div id="conflict-banner" class="conflict-banner" role="alert" hidden>
+          <span id="conflict-banner-text" class="conflict-banner-text">Updated in another conversation</span>
+          <div class="conflict-banner-actions">
+            <button id="conflict-load-btn" type="button" class="btn-inline">Load latest</button>
+            <button id="conflict-overwrite-btn" type="button" class="btn-inline btn-inline-danger">Overwrite</button>
+          </div>
+        </div>
         <label id="pad-label" for="pad" class="visually-hidden">Scratchpad content</label>
         <textarea
           id="pad"

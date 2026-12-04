@@ -68,6 +68,64 @@ async function runTests() {
     assert.equal(res1.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.equal(res1.contents[0].text, res2.contents[0].text);
     assert.ok(res1.contents[0].text.includes('clips-list'));
+    assert.ok(res1.contents[0].text.includes('refresh-btn'));
+    assert.ok(res1.contents[0].text.includes('conflict-banner'));
+    assert.ok(res1.contents[0].text.includes('conflict-load-btn'));
+    assert.ok(res1.contents[0].text.includes('conflict-overwrite-btn'));
+    assert.ok(res1.contents[0].text.includes('knownNoteRevision'));
+
+    // Revision-based conditional loading & optimistic concurrency control
+    const initialLoad = await client.callTool({ name: 'app_load_note', arguments: {} });
+    const revNote0 = initialLoad.structuredContent.noteRevision;
+    const revClips0 = initialLoad.structuredContent.clipsRevision;
+    assert.ok(typeof revNote0 === 'string' && revNote0.length > 0);
+    assert.ok(typeof revClips0 === 'string' && revClips0.length > 0);
+
+    const unchangedLoad = await client.callTool({
+      name: 'app_load_note',
+      arguments: { knownNoteRevision: revNote0, knownClipsRevision: revClips0 },
+    });
+    assert.equal(unchangedLoad.structuredContent.noteUnchanged, true);
+    assert.equal(unchangedLoad.structuredContent.clipsUnchanged, true);
+    assert.equal(unchangedLoad.structuredContent.content, undefined);
+    assert.equal(unchangedLoad.structuredContent.clips, undefined);
+
+    // Save note with matching expectedRevision succeeds
+    const saveOk = await client.callTool({
+      name: 'app_save_note',
+      arguments: { content: 'From conv A', expectedRevision: revNote0 },
+    });
+    assert.equal(saveOk.structuredContent.ok, true);
+    assert.equal(saveOk.structuredContent.conflict, false);
+    const revNote1 = saveOk.structuredContent.noteRevision;
+    assert.notEqual(revNote1, revNote0);
+
+    // Polling with stale knownNoteRevision returns noteUnchanged: false and fresh content
+    const staleNotePoll = await client.callTool({
+      name: 'app_load_note',
+      arguments: { knownNoteRevision: revNote0, knownClipsRevision: revClips0 },
+    });
+    assert.equal(staleNotePoll.structuredContent.noteUnchanged, false);
+    assert.equal(staleNotePoll.structuredContent.clipsUnchanged, true);
+    assert.equal(staleNotePoll.structuredContent.content, 'From conv A');
+    assert.equal(staleNotePoll.structuredContent.noteRevision, revNote1);
+
+    // Save note with stale expectedRevision & different content detects conflict without clobbering disk
+    const saveConflict = await client.callTool({
+      name: 'app_save_note',
+      arguments: { content: 'Stale conv B', expectedRevision: revNote0 },
+    });
+    assert.equal(saveConflict.structuredContent.ok, false);
+    assert.equal(saveConflict.structuredContent.conflict, true);
+    assert.equal(saveConflict.structuredContent.content, 'From conv A');
+
+    // Force overwrite (without expectedRevision) succeeds
+    const saveForced = await client.callTool({
+      name: 'app_save_note',
+      arguments: { content: '' },
+    });
+    assert.equal(saveForced.structuredContent.ok, true);
+    assert.equal(saveForced.structuredContent.conflict, false);
 
     // Concurrent note writes
     await Promise.all([
@@ -123,6 +181,50 @@ async function runTests() {
     });
     assert.equal(uiDeleted.structuredContent.clips.length, 1);
     assert.equal(uiDeleted.structuredContent.clips[0].id, agentId);
+
+    // Stale knownClipsRevision detects clip changes
+    const staleClipsPoll = await client.callTool({
+      name: 'app_load_note',
+      arguments: { knownClipsRevision: revClips0 },
+    });
+    assert.equal(staleClipsPoll.structuredContent.clipsUnchanged, false);
+    assert.equal(staleClipsPoll.structuredContent.clips.length, 1);
+    const matchedClipsPoll = await client.callTool({
+      name: 'app_load_note',
+      arguments: { knownClipsRevision: staleClipsPoll.structuredContent.clipsRevision },
+    });
+    assert.equal(matchedClipsPoll.structuredContent.clipsUnchanged, true);
+    assert.equal(matchedClipsPoll.structuredContent.clips, undefined);
+
+    // External disk write to scratchpad.md invalidates stat cache and updates noteRevision
+    const preExtLoad = await client.callTool({ name: 'app_load_note', arguments: {} });
+    const preExtRev = preExtLoad.structuredContent.noteRevision;
+    fs.writeFileSync(path.join(tmpDataDir, 'scratchpad.md'), 'External disk edit\n', 'utf8');
+    const postExtLoad = await client.callTool({
+      name: 'app_load_note',
+      arguments: { knownNoteRevision: preExtRev },
+    });
+    assert.equal(postExtLoad.structuredContent.noteUnchanged, false);
+    assert.equal(postExtLoad.structuredContent.content, 'External disk edit\n');
+    assert.notEqual(postExtLoad.structuredContent.noteRevision, preExtRev);
+
+    // Hand-edited clips.json missing id/createdAt keeps a stable clipsRevision across polls
+    fs.writeFileSync(
+      path.join(tmpDataDir, 'clips.json'),
+      JSON.stringify([{ title: 'Manual', content: 'Hand-edited clip' }]),
+      'utf8',
+    );
+    const manualPoll1 = await client.callTool({ name: 'app_load_note', arguments: {} });
+    const manualRev1 = manualPoll1.structuredContent.clipsRevision;
+    assert.equal(manualPoll1.structuredContent.clips.length, 1);
+    assert.equal(manualPoll1.structuredContent.clips[0].title, 'Manual');
+    const manualPoll2 = await client.callTool({
+      name: 'app_load_note',
+      arguments: { knownClipsRevision: manualRev1 },
+    });
+    assert.equal(manualPoll2.structuredContent.clipsUnchanged, true);
+    assert.equal(manualPoll2.structuredContent.clipsRevision, manualRev1);
+    assert.equal(manualPoll2.structuredContent.clips, undefined);
 
     // Corrupted JSON backup & recovery
     fs.writeFileSync(path.join(tmpDataDir, 'clips.json'), '{broken', 'utf8');

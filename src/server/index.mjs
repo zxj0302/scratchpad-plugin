@@ -70,6 +70,8 @@ const CLIPS_PATH = path.join(dataDir, 'clips.json');
 let noteQueue = Promise.resolve();
 let clipsQueue = Promise.resolve();
 let lastCorruptRaw = null;
+let noteCache = null; // { ino, mtimeMs, size, state }
+let clipsCache = null; // { ino, mtimeMs, size, state }
 
 function enqueueNoteOp(fn) {
   const run = noteQueue.then(fn, fn);
@@ -95,6 +97,10 @@ function computeStats(text) {
   const chars = text.length;
   const lines = text.length === 0 ? 0 : text.split(/\r\n|\r|\n/).length;
   return { chars, lines };
+}
+
+function computeRevision(text) {
+  return crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex').slice(0, 16);
 }
 
 function firstNonEmptyLine(text, maxLen = 40) {
@@ -137,20 +143,45 @@ async function atomicWriteFile(targetPath, text) {
 
 async function readNoteState() {
   try {
-    const [content, stat] = await Promise.all([
-      fs.promises.readFile(NOTE_PATH, 'utf8'),
-      fs.promises.stat(NOTE_PATH),
-    ]);
-    return {
-      content,
-      updatedAt: stat.mtime.toISOString(),
-      filePath: NOTE_PATH,
-      ...computeStats(content),
-    };
+    const stat = await fs.promises.stat(NOTE_PATH);
+    if (
+      noteCache &&
+      noteCache.ino === stat.ino &&
+      noteCache.mtimeMs === stat.mtimeMs &&
+      noteCache.size === stat.size
+    ) {
+      return { ...noteCache.state };
+    }
+
+    const fh = await fs.promises.open(NOTE_PATH, 'r');
+    try {
+      const [fhStat, content] = await Promise.all([
+        fh.stat(),
+        fh.readFile('utf8'),
+      ]);
+      const state = {
+        content,
+        noteRevision: computeRevision(content),
+        updatedAt: fhStat.mtime.toISOString(),
+        filePath: NOTE_PATH,
+        ...computeStats(content),
+      };
+      noteCache = {
+        ino: fhStat.ino,
+        mtimeMs: fhStat.mtimeMs,
+        size: fhStat.size,
+        state,
+      };
+      return { ...state };
+    } finally {
+      await fh.close();
+    }
   } catch (err) {
     if (err && err.code === 'ENOENT') {
+      noteCache = null;
       return {
         content: '',
+        noteRevision: computeRevision(''),
         updatedAt: null,
         filePath: NOTE_PATH,
         chars: 0,
@@ -163,11 +194,19 @@ async function readNoteState() {
 
 async function atomicWriteNote(content) {
   const stat = await atomicWriteFile(NOTE_PATH, content);
-  return {
+  const saved = {
+    noteRevision: computeRevision(content),
     updatedAt: stat.mtime.toISOString(),
     filePath: NOTE_PATH,
     ...computeStats(content),
   };
+  noteCache = {
+    ino: stat.ino,
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    state: { content, ...saved },
+  };
+  return saved;
 }
 
 function normalizeClipItems(rawItems) {
@@ -227,34 +266,76 @@ async function backupCorruptClips(raw) {
   }
 }
 
+function cloneClipsState(state) {
+  return {
+    ...state,
+    clips: state.clips.map((c) => ({ ...c })),
+  };
+}
+
 async function readClipsState() {
   try {
-    const [raw, stat] = await Promise.all([
-      fs.promises.readFile(CLIPS_PATH, 'utf8'),
-      fs.promises.stat(CLIPS_PATH),
-    ]);
+    const stat = await fs.promises.stat(CLIPS_PATH);
+    if (
+      clipsCache &&
+      clipsCache.ino === stat.ino &&
+      clipsCache.mtimeMs === stat.mtimeMs &&
+      clipsCache.size === stat.size
+    ) {
+      return cloneClipsState(clipsCache.state);
+    }
+
+    const fh = await fs.promises.open(CLIPS_PATH, 'r');
+    let fhStat;
+    let raw;
+    try {
+      [fhStat, raw] = await Promise.all([fh.stat(), fh.readFile('utf8')]);
+    } finally {
+      await fh.close();
+    }
+
     let parsed;
     try {
       parsed = JSON.parse(raw);
       lastCorruptRaw = null;
     } catch {
       await backupCorruptClips(raw);
-      return {
+      const corruptState = {
         clips: [],
-        clipsUpdatedAt: stat.mtime.toISOString(),
+        clipsRevision: computeRevision('[]'),
+        clipsUpdatedAt: fhStat.mtime.toISOString(),
         clipsFilePath: CLIPS_PATH,
       };
+      clipsCache = {
+        ino: fhStat.ino,
+        mtimeMs: fhStat.mtimeMs,
+        size: fhStat.size,
+        state: corruptState,
+      };
+      return cloneClipsState(corruptState);
     }
+
     const items = Array.isArray(parsed) ? parsed : parsed?.items;
-    return {
-      clips: normalizeClipItems(items),
-      clipsUpdatedAt: stat.mtime.toISOString(),
+    const clips = normalizeClipItems(items);
+    const state = {
+      clips,
+      clipsRevision: computeRevision(JSON.stringify(clips)),
+      clipsUpdatedAt: fhStat.mtime.toISOString(),
       clipsFilePath: CLIPS_PATH,
     };
+    clipsCache = {
+      ino: fhStat.ino,
+      mtimeMs: fhStat.mtimeMs,
+      size: fhStat.size,
+      state,
+    };
+    return cloneClipsState(state);
   } catch (err) {
     if (err && err.code === 'ENOENT') {
+      clipsCache = null;
       return {
         clips: [],
+        clipsRevision: computeRevision('[]'),
         clipsUpdatedAt: null,
         clipsFilePath: CLIPS_PATH,
       };
@@ -268,11 +349,19 @@ async function atomicWriteClips(rawItems) {
   const payload = JSON.stringify({ version: 1, items: clips }, null, 2);
   const stat = await atomicWriteFile(CLIPS_PATH, `${payload}\n`);
   lastCorruptRaw = null;
-  return {
+  const state = {
     clips,
+    clipsRevision: computeRevision(JSON.stringify(clips)),
     clipsUpdatedAt: stat.mtime.toISOString(),
     clipsFilePath: CLIPS_PATH,
   };
+  clipsCache = {
+    ino: stat.ino,
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    state,
+  };
+  return cloneClipsState(state);
 }
 
 const TOOLS = [
@@ -371,7 +460,16 @@ const TOOLS = [
     description: 'Internal app-only tool to load the current scratchpad note and clips.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        knownNoteRevision: {
+          type: 'string',
+          description: 'Optional last known note revision hash to skip unchanged content.',
+        },
+        knownClipsRevision: {
+          type: 'string',
+          description: 'Optional last known clips revision hash to skip unchanged items.',
+        },
+      },
       additionalProperties: false,
     },
     _meta: {
@@ -388,6 +486,10 @@ const TOOLS = [
         content: {
           type: 'string',
           description: 'Full scratchpad note content.',
+        },
+        expectedRevision: {
+          type: 'string',
+          description: 'Optional expected note revision hash for optimistic concurrency control.',
         },
       },
       required: ['content'],
@@ -457,7 +559,7 @@ const TOOLS = [
 const server = new Server(
   {
     name: 'scratchpad',
-    version: '1.0.0',
+    version: '1.0.1',
   },
   {
     capabilities: {
@@ -534,6 +636,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const fullPayload = {
       ...noteState,
       clips: clipsState.clips,
+      clipsRevision: clipsState.clipsRevision,
       clipsUpdatedAt: clipsState.clipsUpdatedAt,
       clipsFilePath: clipsState.clipsFilePath,
       truncated: false,
@@ -545,11 +648,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         : {
             content: '',
             truncated: true,
+            noteRevision: noteState.noteRevision,
             updatedAt: noteState.updatedAt,
             filePath: noteState.filePath,
             chars: noteState.chars,
             lines: noteState.lines,
             clips: [],
+            clipsRevision: clipsState.clipsRevision,
             clipsUpdatedAt: clipsState.clipsUpdatedAt,
             clipsFilePath: clipsState.clipsFilePath,
           };
@@ -675,6 +780,36 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'app_load_note') {
     const [noteState, clipsState] = await Promise.all([readNoteState(), readClipsState()]);
+    const knownNoteRevision =
+      typeof args.knownNoteRevision === 'string' && args.knownNoteRevision.trim()
+        ? args.knownNoteRevision.trim()
+        : null;
+    const knownClipsRevision =
+      typeof args.knownClipsRevision === 'string' && args.knownClipsRevision.trim()
+        ? args.knownClipsRevision.trim()
+        : null;
+    const noteUnchanged = Boolean(
+      knownNoteRevision && knownNoteRevision === noteState.noteRevision,
+    );
+    const clipsUnchanged = Boolean(
+      knownClipsRevision && knownClipsRevision === clipsState.clipsRevision,
+    );
+
+    const structuredContent = {
+      noteRevision: noteState.noteRevision,
+      updatedAt: noteState.updatedAt,
+      filePath: noteState.filePath,
+      chars: noteState.chars,
+      lines: noteState.lines,
+      noteUnchanged,
+      clipsRevision: clipsState.clipsRevision,
+      clipsUpdatedAt: clipsState.clipsUpdatedAt,
+      clipsFilePath: clipsState.clipsFilePath,
+      clipsUnchanged,
+      ...(noteUnchanged ? {} : { content: noteState.content }),
+      ...(clipsUnchanged ? {} : { clips: clipsState.clips }),
+    };
+
     return {
       content: [
         {
@@ -682,12 +817,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           text: `Loaded ${noteState.chars} characters and ${clipsState.clips.length} clips.`,
         },
       ],
-      structuredContent: {
-        ...noteState,
-        clips: clipsState.clips,
-        clipsUpdatedAt: clipsState.clipsUpdatedAt,
-        clipsFilePath: clipsState.clipsFilePath,
-      },
+      structuredContent,
     };
   }
 
@@ -695,18 +825,38 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (typeof args.content !== 'string') {
       throw new Error('Argument "content" must be a string.');
     }
-    const saved = await enqueueNoteOp(() => atomicWriteNote(args.content));
+    const expectedRevision =
+      typeof args.expectedRevision === 'string' && args.expectedRevision.trim()
+        ? args.expectedRevision.trim()
+        : null;
+    const saved = await enqueueNoteOp(async () => {
+      if (expectedRevision) {
+        const current = await readNoteState();
+        if (current.noteRevision !== expectedRevision && current.content !== args.content) {
+          return {
+            ok: false,
+            conflict: true,
+            ...current,
+          };
+        }
+      }
+      const next = await atomicWriteNote(args.content);
+      return {
+        ok: true,
+        conflict: false,
+        ...next,
+      };
+    });
     return {
       content: [
         {
           type: 'text',
-          text: `Saved ${saved.chars} characters to ${saved.filePath}.`,
+          text: saved.conflict
+            ? `Conflict detected saving scratchpad note (expected ${expectedRevision}, current ${saved.noteRevision}).`
+            : `Saved ${saved.chars} characters to ${saved.filePath}.`,
         },
       ],
-      structuredContent: {
-        ok: true,
-        ...saved,
-      },
+      structuredContent: saved,
     };
   }
 

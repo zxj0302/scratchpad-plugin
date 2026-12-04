@@ -16,11 +16,16 @@ interface ClipItem {
 interface NoteAndClipsPayload {
   ok?: boolean;
   notFound?: boolean;
+  conflict?: boolean;
   content?: string;
   truncated?: boolean;
+  noteRevision?: string | null;
+  noteUnchanged?: boolean;
   updatedAt?: string | null;
   chars?: number;
   clips?: ClipItem[];
+  clipsRevision?: string | null;
+  clipsUnchanged?: boolean;
   clipsUpdatedAt?: string | null;
 }
 
@@ -52,6 +57,13 @@ const STRINGS = {
     cancel: '取消',
     save: '保存',
     undo: '撤销',
+    refreshTitle: '同步最新内容',
+    refreshAria: '同步最新内容',
+    synced: '已同步',
+    conflict: '有外部更新',
+    conflictBannerText: '草稿纸已在其他对话更新，请选择处理方式',
+    loadLatest: '载入最新',
+    overwrite: '覆盖保存',
     attach: '附给对话',
     attachTitle: '将选中内容或全文附加为下条消息上下文',
     copy: '复制',
@@ -116,6 +128,13 @@ const STRINGS = {
     cancel: 'Cancel',
     save: 'Save',
     undo: 'Undo',
+    refreshTitle: 'Sync latest',
+    refreshAria: 'Sync latest',
+    synced: 'Synced',
+    conflict: 'Updated elsewhere',
+    conflictBannerText: 'Updated in another conversation',
+    loadLatest: 'Load latest',
+    overwrite: 'Overwrite',
     attach: 'Attach',
     attachTitle: 'Attach selected text or full note as next-message context',
     copy: 'Copy',
@@ -171,6 +190,8 @@ type StatusKey =
   | 'saveFailed'
   | 'loadFailed'
   | 'connectFailed'
+  | 'synced'
+  | 'conflict'
   | 'attached'
   | 'attachFailed'
   | 'sent'
@@ -205,6 +226,11 @@ const statusPill = document.getElementById('status-pill') as HTMLSpanElement;
 const statusText = document.getElementById('status-text') as HTMLSpanElement;
 const charCount = document.getElementById('char-count') as HTMLSpanElement;
 const undoBtn = document.getElementById('undo-btn') as HTMLButtonElement;
+const conflictBanner = document.getElementById('conflict-banner') as HTMLDivElement;
+const conflictBannerText = document.getElementById('conflict-banner-text') as HTMLSpanElement;
+const conflictLoadBtn = document.getElementById('conflict-load-btn') as HTMLButtonElement;
+const conflictOverwriteBtn = document.getElementById('conflict-overwrite-btn') as HTMLButtonElement;
+const refreshBtn = document.getElementById('refresh-btn') as HTMLButtonElement;
 const attachBtn = document.getElementById('attach-btn') as HTMLButtonElement;
 const copyBtn = document.getElementById('copy-btn') as HTMLButtonElement;
 const clearBtn = document.getElementById('clear-btn') as HTMLButtonElement;
@@ -228,28 +254,43 @@ const cancelClipBtn = document.getElementById('cancel-clip-btn') as HTMLButtonEl
 const saveClipBtn = document.getElementById('save-clip-btn') as HTMLButtonElement;
 const clipsList = document.getElementById('clips-list') as HTMLDivElement;
 
-const app = new App({ name: 'Scratchpad', version: '1.0.0' }, {});
+const app = new App({ name: 'Scratchpad', version: '1.0.1' }, {});
 
+let isConnected = false;
 let isComposing = false;
 let dirty = false;
 let saving = false;
 let userEditedNote = false;
 let hasUserSavedNote = false;
+let hasAuthoritativeServerLoad = false;
+let hasNoteConflict = false;
+let noteMutationSeq = 0;
+let clipsMutationSeq = 0;
 let activeNoteSave: Promise<boolean> | null = null;
+let loadInFlight: Promise<boolean> | null = null;
 let lastSavedContent = '';
 let lastUpdatedAt: string | null = null;
+let lastNoteRevision: string | null = null;
 let undoSnapshot: string | null = null;
 let saveTimer: number | null = null;
 let clearConfirmTimer: number | null = null;
 let transientStatusTimer: number | null = null;
+let pollTimer: number | null = null;
 let currentStatusKey: StatusKey = 'loading';
 let initialHydrated = false;
+let isShellIntersecting = true;
+let isShellSized = true;
+let lastPointerSyncAt = 0;
+
+const SYNC_POLL_INTERVAL_MS = 2000;
+const POINTER_SYNC_THROTTLE_MS = 400;
 
 let canAttachContext = false;
 let canSendMessage = false;
 let sendingClipId: string | null = null;
 let clips: ClipItem[] = [];
 let lastClipsUpdatedAt: string | null = null;
+let lastClipsRevision: string | null = null;
 let clipOpsInFlight = 0;
 let clipOpChain: Promise<void> = Promise.resolve();
 let editingClipId: string | null = null;
@@ -272,6 +313,11 @@ function applyLocaleStrings() {
   padLabel.textContent = s.padLabel;
   pad.placeholder = s.padPlaceholder;
   undoBtn.textContent = s.undo;
+  conflictBannerText.textContent = s.conflictBannerText;
+  conflictLoadBtn.textContent = s.loadLatest;
+  conflictOverwriteBtn.textContent = s.overwrite;
+  refreshBtn.title = s.refreshTitle;
+  refreshBtn.setAttribute('aria-label', s.refreshAria);
   attachBtn.textContent = s.attach;
   attachBtn.title = s.attachTitle;
   copyBtn.textContent = s.copy;
@@ -298,6 +344,18 @@ function applyLocaleStrings() {
   updateCharCount();
 }
 
+function restoreBaseStatus() {
+  if (hasNoteConflict) {
+    setStatus('error', 'conflict');
+  } else if (saving || clipOpsInFlight > 0) {
+    setStatus('saving', 'saving');
+  } else if (dirty) {
+    setStatus('dirty', 'unsaved');
+  } else {
+    setStatus('saved', 'saved');
+  }
+}
+
 function setStatus(
   state: 'idle' | 'saved' | 'dirty' | 'saving' | 'attached' | 'error',
   key: StatusKey,
@@ -313,13 +371,7 @@ function setStatus(
   if (autoRevertMs) {
     transientStatusTimer = window.setTimeout(() => {
       transientStatusTimer = null;
-      if (dirty) {
-        setStatus('dirty', 'unsaved');
-      } else if (saving || clipOpsInFlight > 0) {
-        setStatus('saving', 'saving');
-      } else {
-        setStatus('saved', 'saved');
-      }
+      restoreBaseStatus();
     }, autoRevertMs);
   }
 }
@@ -383,17 +435,36 @@ function getSelectedOrAllPadText(): string {
   return selected || pad.value;
 }
 
-function canHydrateFromToolResult(data: NoteAndClipsPayload): boolean {
-  if (dirty || saving || isComposing || userEditedNote) {
-    return false;
+function isViewActive(): boolean {
+  return !document.hidden && isShellIntersecting && isShellSized;
+}
+
+function clearConflictState() {
+  hasNoteConflict = false;
+  conflictBanner.hidden = true;
+}
+
+function showConflictState() {
+  hasNoteConflict = true;
+  conflictBanner.hidden = false;
+  setStatus('error', 'conflict');
+}
+
+function startSyncPolling() {
+  if (pollTimer === null) {
+    pollTimer = window.setInterval(() => {
+      if (isViewActive()) {
+        void loadFromServer();
+      }
+    }, SYNC_POLL_INTERVAL_MS);
   }
-  if (!hasUserSavedNote) {
-    return true;
+}
+
+function stopSyncPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
   }
-  return (
-    data.updatedAt != null &&
-    (lastUpdatedAt == null || data.updatedAt > lastUpdatedAt)
-  );
 }
 
 function applyNoteState(data: NoteAndClipsPayload | undefined) {
@@ -401,12 +472,23 @@ function applyNoteState(data: NoteAndClipsPayload | undefined) {
     return;
   }
   if (pad.value !== data.content) {
+    const prevScrollTop = pad.scrollTop;
+    const isFocused = document.activeElement === pad;
+    const prevStart = pad.selectionStart ?? 0;
+    const prevEnd = pad.selectionEnd ?? 0;
     pad.value = data.content;
+    pad.scrollTop = prevScrollTop;
+    if (isFocused) {
+      const maxLen = pad.value.length;
+      pad.setSelectionRange(Math.min(prevStart, maxLen), Math.min(prevEnd, maxLen));
+    }
   }
   lastSavedContent = data.content;
   lastUpdatedAt = data.updatedAt ?? null;
+  lastNoteRevision = data.noteRevision ?? lastNoteRevision;
   dirty = false;
   userEditedNote = false;
+  clearConflictState();
   updateCharCount();
   if (clipOpsInFlight === 0) {
     setStatus('saved', 'saved');
@@ -419,77 +501,170 @@ function applyClipsState(data: NoteAndClipsPayload | undefined) {
   }
   clips = data.clips;
   lastClipsUpdatedAt = data.clipsUpdatedAt ?? null;
+  lastClipsRevision = data.clipsRevision ?? lastClipsRevision;
   renderClips();
 }
 
-async function loadFromServer(forceUpdate = false) {
-  if (!forceUpdate && (dirty || saving || clipOpsInFlight > 0 || isComposing)) {
-    return;
-  }
+async function runLoadFromServer(options?: {
+  force?: boolean;
+  showFeedback?: boolean;
+}): Promise<boolean> {
+  const force = Boolean(options?.force);
+  const showFeedback = Boolean(options?.showFeedback);
+  const startNoteSeq = noteMutationSeq;
+  const startClipsSeq = clipsMutationSeq;
   try {
+    const args: Record<string, string> = {};
+    if (!force && hasAuthoritativeServerLoad) {
+      if (lastNoteRevision) {
+        args.knownNoteRevision = lastNoteRevision;
+      }
+      if (lastClipsRevision) {
+        args.knownClipsRevision = lastClipsRevision;
+      }
+    }
+
     const result = await app.callServerTool({
       name: 'app_load_note',
-      arguments: {},
+      arguments: args,
     });
+    if (result.isError) {
+      if (!initialHydrated) {
+        setStatus('error', 'loadFailed');
+      }
+      return false;
+    }
     const data = result.structuredContent as NoteAndClipsPayload | undefined;
     if (!data) {
-      return;
+      return false;
     }
-    if (
-      typeof data.content === 'string' &&
-      !dirty &&
-      !saving &&
-      !isComposing &&
-      (!forceUpdate
-        ? data.updatedAt !== lastUpdatedAt || data.content !== lastSavedContent
-        : !userEditedNote && (!hasUserSavedNote || data.updatedAt !== lastUpdatedAt))
-    ) {
-      applyNoteState(data);
-    }
-    if (
-      Array.isArray(data.clips) &&
-      clipOpsInFlight === 0 &&
-      (forceUpdate || data.clipsUpdatedAt !== lastClipsUpdatedAt)
-    ) {
-      applyClipsState(data);
-    }
+
+    hasAuthoritativeServerLoad = true;
     initialHydrated = true;
+
+    if (noteMutationSeq === startNoteSeq && !saving) {
+      if (data.noteUnchanged) {
+        lastNoteRevision = data.noteRevision ?? lastNoteRevision;
+        lastUpdatedAt = data.updatedAt ?? lastUpdatedAt;
+      } else if (typeof data.content === 'string') {
+        const noteChanged = data.noteRevision
+          ? data.noteRevision !== lastNoteRevision
+          : data.updatedAt !== lastUpdatedAt || data.content !== lastSavedContent;
+        if (!dirty && !isComposing && !hasNoteConflict) {
+          if (
+            force ||
+            noteChanged ||
+            lastNoteRevision === null ||
+            pad.value !== data.content
+          ) {
+            applyNoteState(data);
+          }
+        } else if (dirty && noteChanged && data.content !== pad.value) {
+          showConflictState();
+        }
+      }
+    }
+
+    if (clipsMutationSeq === startClipsSeq && clipOpsInFlight === 0) {
+      if (data.clipsUnchanged) {
+        lastClipsRevision = data.clipsRevision ?? lastClipsRevision;
+        lastClipsUpdatedAt = data.clipsUpdatedAt ?? lastClipsUpdatedAt;
+      } else if (Array.isArray(data.clips)) {
+        const clipsChanged = data.clipsRevision
+          ? data.clipsRevision !== lastClipsRevision
+          : force ||
+            data.clipsUpdatedAt !== lastClipsUpdatedAt ||
+            lastClipsRevision === null;
+        if (force || clipsChanged) {
+          applyClipsState(data);
+        }
+      }
+    }
+
+    if (showFeedback && !hasNoteConflict && !dirty && !saving) {
+      setStatus('saved', 'synced', 1200);
+    }
+    return true;
   } catch {
     if (!initialHydrated) {
       setStatus('error', 'loadFailed');
     }
+    return false;
   }
 }
 
-async function runNoteSaveLoop(): Promise<boolean> {
+async function loadFromServer(options?: {
+  force?: boolean;
+  showFeedback?: boolean;
+}): Promise<boolean> {
+  if (!isConnected) {
+    return false;
+  }
+  if (loadInFlight) {
+    if (!options?.force && !options?.showFeedback) {
+      return loadInFlight;
+    }
+    await loadInFlight;
+  }
+  const task = runLoadFromServer(options).finally(() => {
+    if (loadInFlight === task) {
+      loadInFlight = null;
+    }
+  });
+  loadInFlight = task;
+  return task;
+}
+
+async function runNoteSaveLoop(initialForceOverwrite = false): Promise<boolean> {
   saving = true;
+  let forceOverwrite = initialForceOverwrite;
   try {
     while (true) {
       const contentToSave = pad.value;
-      if (!dirty && contentToSave === lastSavedContent) {
-        if (clipOpsInFlight === 0) {
-          setStatus('saved', 'saved');
-        }
+      if (!forceOverwrite && !dirty && contentToSave === lastSavedContent) {
+        restoreBaseStatus();
         return true;
       }
 
-      setStatus('saving', 'saving');
+      if (!hasNoteConflict) {
+        setStatus('saving', 'saving');
+      }
+      noteMutationSeq += 1;
       try {
+        const saveArgs: Record<string, unknown> = { content: contentToSave };
+        if (!forceOverwrite && lastNoteRevision) {
+          saveArgs.expectedRevision = lastNoteRevision;
+        }
         const result = await app.callServerTool({
           name: 'app_save_note',
-          arguments: { content: contentToSave },
+          arguments: saveArgs,
         });
+        if (result.isError) {
+          dirty = true;
+          setStatus('error', 'saveFailed');
+          return false;
+        }
         const data = result.structuredContent as NoteAndClipsPayload | undefined;
+        if (data?.conflict) {
+          dirty = true;
+          showConflictState();
+          return false;
+        }
+
+        noteMutationSeq += 1;
+        clearConflictState();
         lastSavedContent = contentToSave;
         lastUpdatedAt = data?.updatedAt ?? lastUpdatedAt;
+        lastNoteRevision = data?.noteRevision ?? lastNoteRevision;
+        hasAuthoritativeServerLoad = true;
+        forceOverwrite = false;
+
         if (pad.value === contentToSave) {
           dirty = false;
           userEditedNote = false;
           hasUserSavedNote = true;
           initialHydrated = true;
-          if (clipOpsInFlight === 0) {
-            setStatus('saved', 'saved');
-          }
+          restoreBaseStatus();
           return true;
         }
         // User typed more while save was in-flight; loop once to persist latest content.
@@ -506,22 +681,24 @@ async function runNoteSaveLoop(): Promise<boolean> {
   }
 }
 
-function flushSaveNote(): Promise<boolean> {
+async function flushSaveNote(options?: { forceOverwrite?: boolean }): Promise<boolean> {
+  const forceOverwrite = Boolean(options?.forceOverwrite);
   if (saveTimer !== null) {
     window.clearTimeout(saveTimer);
     saveTimer = null;
   }
   if (activeNoteSave) {
-    return activeNoteSave;
+    const prevOk = await activeNoteSave;
+    if (!forceOverwrite) {
+      return prevOk;
+    }
   }
   const contentToSave = pad.value;
-  if (!dirty && contentToSave === lastSavedContent) {
-    if (clipOpsInFlight === 0) {
-      setStatus('saved', 'saved');
-    }
-    return Promise.resolve(true);
+  if (!forceOverwrite && !dirty && contentToSave === lastSavedContent) {
+    restoreBaseStatus();
+    return true;
   }
-  activeNoteSave = runNoteSaveLoop();
+  activeNoteSave = runNoteSaveLoop(forceOverwrite);
   return activeNoteSave;
 }
 
@@ -530,33 +707,47 @@ function runClipMutation(
   successKey?: StatusKey,
 ): Promise<boolean> {
   clipOpsInFlight += 1;
-  setStatus('saving', 'saving');
+  clipsMutationSeq += 1;
+  if (!hasNoteConflict) {
+    setStatus('saving', 'saving');
+  }
 
   const task = clipOpChain.then(async () => {
+    let hadTransientStatus = false;
     try {
       const result = await app.callServerTool({
         name: 'app_mutate_clip',
         arguments: args,
       });
+      if (result.isError) {
+        hadTransientStatus = true;
+        setStatus('error', 'saveFailed', 1800);
+        return false;
+      }
       const data = result.structuredContent as NoteAndClipsPayload | undefined;
       if (data && Array.isArray(data.clips)) {
+        clipsMutationSeq += 1;
         applyClipsState(data);
       }
       if (data?.notFound) {
+        hadTransientStatus = true;
         setStatus('error', 'notFound', 1800);
         return false;
       }
-      if (successKey) {
+      if (successKey && !hasNoteConflict) {
+        hadTransientStatus = true;
         setStatus('saved', successKey, 1500);
-      } else if (clipOpsInFlight <= 1 && !dirty && !saving) {
-        setStatus('saved', 'saved');
       }
       return true;
     } catch {
-      setStatus('error', 'saveFailed');
+      hadTransientStatus = true;
+      setStatus('error', 'saveFailed', 1800);
       return false;
     } finally {
       clipOpsInFlight = Math.max(0, clipOpsInFlight - 1);
+      if (!hadTransientStatus) {
+        restoreBaseStatus();
+      }
     }
   });
 
@@ -568,12 +759,15 @@ function runClipMutation(
 }
 
 function scheduleSave() {
+  if (hasNoteConflict) {
+    return;
+  }
   if (saveTimer !== null) {
     window.clearTimeout(saveTimer);
   }
   saveTimer = window.setTimeout(() => {
     saveTimer = null;
-    if (!isComposing) {
+    if (!isComposing && !hasNoteConflict) {
       void flushSaveNote();
     }
   }, 350);
@@ -612,12 +806,15 @@ function insertIntoPad(snippet: string) {
 
   pad.focus();
   pad.setSelectionRange(nextCursor, nextCursor);
+  noteMutationSeq += 1;
   dirty = true;
   userEditedNote = true;
   updateCharCount();
-  setStatus('saving', 'saving');
+  if (!hasNoteConflict) {
+    setStatus('saving', 'saving');
+  }
   void flushSaveNote().then((ok) => {
-    if (ok) {
+    if (ok && !hasNoteConflict) {
       setStatus('saved', 'inserted', 1500);
     }
   });
@@ -1007,22 +1204,31 @@ app.ontoolinput = () => {
 app.ontoolresult = (result) => {
   const data = result.structuredContent as NoteAndClipsPayload | undefined;
   if (data?.truncated) {
-    void loadFromServer(true);
+    if (isConnected) {
+      void loadFromServer({ force: true });
+    }
     return;
   }
-  if (data) {
-    if (typeof data.content === 'string') {
-      if (canHydrateFromToolResult(data)) {
-        applyNoteState(data);
-      }
+  if (!hasAuthoritativeServerLoad && data) {
+    // Allow fast first-paint hydration from tool result; init() pulls authoritative state right after connect().
+    if (
+      typeof data.content === 'string' &&
+      !dirty &&
+      !saving &&
+      !isComposing &&
+      !userEditedNote &&
+      !hasUserSavedNote
+    ) {
+      applyNoteState(data);
       initialHydrated = true;
     }
-    if (Array.isArray(data.clips)) {
-      if (clipOpsInFlight === 0) {
-        applyClipsState(data);
-      }
+    if (Array.isArray(data.clips) && clipOpsInFlight === 0 && lastClipsRevision === null) {
+      applyClipsState(data);
       initialHydrated = true;
     }
+  }
+  if (isConnected && hasAuthoritativeServerLoad) {
+    void loadFromServer();
   }
 };
 
@@ -1036,22 +1242,28 @@ pad.addEventListener('compositionstart', () => {
 
 pad.addEventListener('compositionend', () => {
   isComposing = false;
+  noteMutationSeq += 1;
   dirty = true;
   userEditedNote = true;
   updateCharCount();
-  setStatus('dirty', 'unsaved');
-  scheduleSave();
+  if (!hasNoteConflict) {
+    setStatus('dirty', 'unsaved');
+    scheduleSave();
+  }
 });
 
 pad.addEventListener('input', () => {
   clearUndoSnapshot();
   resetClearConfirm();
+  noteMutationSeq += 1;
   dirty = true;
   userEditedNote = true;
   updateCharCount();
-  setStatus('dirty', 'unsaved');
-  if (!isComposing) {
-    scheduleSave();
+  if (!hasNoteConflict) {
+    setStatus('dirty', 'unsaved');
+    if (!isComposing) {
+      scheduleSave();
+    }
   }
 });
 
@@ -1061,34 +1273,97 @@ pad.addEventListener('keydown', (event) => {
   }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault();
+    if (hasNoteConflict) {
+      conflictLoadBtn.focus();
+      return;
+    }
     void flushSaveNote();
   }
 });
 
+pad.addEventListener('focus', () => {
+  if (!dirty) {
+    void loadFromServer();
+  }
+});
+
 pad.addEventListener('blur', () => {
-  if (dirty && !isComposing) {
+  if (dirty && !isComposing && !hasNoteConflict) {
     void flushSaveNote();
   }
 });
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    if (dirty && !isComposing) {
+    if (dirty && !isComposing && !hasNoteConflict) {
       void flushSaveNote();
     }
   } else {
-    void loadFromServer(false);
+    void loadFromServer();
   }
 });
 
 window.addEventListener('focus', () => {
-  void loadFromServer(false);
+  void loadFromServer();
+});
+
+window.addEventListener('pageshow', () => {
+  if (isConnected) {
+    startSyncPolling();
+    void loadFromServer();
+  }
+});
+
+shell.addEventListener('pointerenter', () => {
+  const now = Date.now();
+  if (now - lastPointerSyncAt >= POINTER_SYNC_THROTTLE_MS) {
+    lastPointerSyncAt = now;
+    void loadFromServer();
+  }
 });
 
 window.addEventListener('pagehide', () => {
-  if (dirty) {
+  stopSyncPolling();
+  if (dirty && !hasNoteConflict) {
     void flushSaveNote();
   }
+});
+
+refreshBtn.addEventListener('click', async () => {
+  refreshBtn.disabled = true;
+  refreshBtn.dataset.loading = 'true';
+  try {
+    if (hasNoteConflict) {
+      await loadFromServer({ force: true });
+      conflictLoadBtn.focus();
+    } else if (dirty && !isComposing) {
+      const ok = await flushSaveNote();
+      if (ok) {
+        await loadFromServer({ force: true, showFeedback: true });
+      }
+    } else {
+      await loadFromServer({ force: true, showFeedback: true });
+    }
+  } finally {
+    refreshBtn.disabled = false;
+    delete refreshBtn.dataset.loading;
+  }
+});
+
+conflictLoadBtn.addEventListener('click', () => {
+  undoSnapshot = pad.value;
+  undoBtn.hidden = false;
+  noteMutationSeq += 1;
+  clearConflictState();
+  dirty = false;
+  userEditedNote = false;
+  void loadFromServer({ force: true, showFeedback: true });
+});
+
+conflictOverwriteBtn.addEventListener('click', () => {
+  noteMutationSeq += 1;
+  clearConflictState();
+  void flushSaveNote({ forceOverwrite: true });
 });
 
 attachBtn.addEventListener('click', async () => {
@@ -1140,6 +1415,7 @@ clearBtn.addEventListener('click', () => {
   undoSnapshot = pad.value;
   undoBtn.hidden = false;
   pad.value = '';
+  noteMutationSeq += 1;
   dirty = true;
   userEditedNote = true;
   updateCharCount();
@@ -1156,6 +1432,7 @@ undoBtn.addEventListener('click', () => {
   }
   pad.value = undoSnapshot;
   clearUndoSnapshot();
+  noteMutationSeq += 1;
   dirty = true;
   userEditedNote = true;
   updateCharCount();
@@ -1252,6 +1529,7 @@ async function init() {
   renderClips();
   try {
     await app.connect();
+    isConnected = true;
     applyHostContext(app.getHostContext());
     const caps = app.getHostCapabilities();
     canAttachContext = Boolean(caps?.updateModelContext);
@@ -1259,11 +1537,40 @@ async function init() {
     attachBtn.hidden = !canAttachContext;
     renderClips();
 
-    window.setTimeout(() => {
-      if (!initialHydrated) {
-        void loadFromServer(true);
-      }
-    }, 30);
+    // Always pull authoritative state from server on mount (even if ontoolresult replayed).
+    void loadFromServer({ force: true });
+
+    if (typeof IntersectionObserver === 'function') {
+      const intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (!entry) return;
+          const nextIntersecting = entry.isIntersecting;
+          if (nextIntersecting && !isShellIntersecting) {
+            void loadFromServer();
+          }
+          isShellIntersecting = nextIntersecting;
+        },
+        { threshold: 0 },
+      );
+      intersectionObserver.observe(shell);
+    }
+
+    if (typeof ResizeObserver === 'function') {
+      const resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        const { width, height } = entry.contentRect;
+        const nextSized = width > 0 && height > 0;
+        if (nextSized && !isShellSized) {
+          void loadFromServer();
+        }
+        isShellSized = nextSized;
+      });
+      resizeObserver.observe(shell);
+    }
+
+    startSyncPolling();
   } catch {
     setStatus('error', 'connectFailed');
   }
