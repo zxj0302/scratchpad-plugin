@@ -458,6 +458,12 @@ function unlockPadEditing() {
   clearBtn.disabled = false;
 }
 
+function setConflictButtonsDisabled(disabled: boolean) {
+  conflictLoadBtn.disabled = disabled;
+  conflictMergeBtn.disabled = disabled;
+  conflictOverwriteBtn.disabled = disabled;
+}
+
 function clearConflictState() {
   hasNoteConflict = false;
   conflictBanner.hidden = true;
@@ -654,7 +660,7 @@ async function runNoteSaveLoop(initialForceOverwrite = false): Promise<boolean> 
         void loadFromServer({ force: true });
         return false;
       }
-      if (!hasNoteConflict) {
+      if (!hasNoteConflict || forceOverwrite) {
         setStatus('saving', 'saving');
       }
       noteMutationSeq += 1;
@@ -669,7 +675,7 @@ async function runNoteSaveLoop(initialForceOverwrite = false): Promise<boolean> 
         });
         if (result.isError) {
           dirty = true;
-          setStatus('error', 'saveFailed');
+          setStatus('error', 'saveFailed', hasNoteConflict ? 1800 : undefined);
           return false;
         }
         const data = result.structuredContent as NoteAndClipsPayload | undefined;
@@ -699,7 +705,7 @@ async function runNoteSaveLoop(initialForceOverwrite = false): Promise<boolean> 
         dirty = true;
       } catch {
         dirty = true;
-        setStatus('error', 'saveFailed');
+        setStatus('error', 'saveFailed', hasNoteConflict ? 1800 : undefined);
         return false;
       }
     }
@@ -1381,20 +1387,39 @@ refreshBtn.addEventListener('click', async () => {
   }
 });
 
-conflictLoadBtn.addEventListener('click', () => {
-  undoSnapshot = pad.value;
-  undoBtn.hidden = false;
-  noteMutationSeq += 1;
-  clearConflictState();
-  dirty = false;
-  userEditedNote = false;
-  void loadFromServer({ force: true, showFeedback: true });
+conflictLoadBtn.addEventListener('click', async () => {
+  setConflictButtonsDisabled(true);
+  try {
+    const result = await app.callServerTool({
+      name: 'app_load_note',
+      arguments: {},
+    });
+    const data = result.structuredContent as NoteAndClipsPayload | undefined;
+    if (result.isError || !data || typeof data.content !== 'string') {
+      setStatus('error', 'loadFailed', 1800);
+      return;
+    }
+
+    if (saveTimer !== null) {
+      window.clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    undoSnapshot = pad.value;
+    undoBtn.hidden = false;
+    noteMutationSeq += 1;
+    hasAuthoritativeServerLoad = true;
+    unlockPadEditing();
+    applyNoteState(data);
+    setStatus('saved', 'synced', 1200);
+  } catch {
+    setStatus('error', 'loadFailed', 1800);
+  } finally {
+    setConflictButtonsDisabled(false);
+  }
 });
 
 conflictMergeBtn.addEventListener('click', async () => {
-  conflictLoadBtn.disabled = true;
-  conflictMergeBtn.disabled = true;
-  conflictOverwriteBtn.disabled = true;
+  setConflictButtonsDisabled(true);
   try {
     const result = await app.callServerTool({
       name: 'app_load_note',
@@ -1445,16 +1470,18 @@ conflictMergeBtn.addEventListener('click', async () => {
   } catch {
     setStatus('error', 'loadFailed', 1800);
   } finally {
-    conflictLoadBtn.disabled = false;
-    conflictMergeBtn.disabled = false;
-    conflictOverwriteBtn.disabled = false;
+    setConflictButtonsDisabled(false);
   }
 });
 
-conflictOverwriteBtn.addEventListener('click', () => {
-  noteMutationSeq += 1;
-  clearConflictState();
-  void flushSaveNote({ forceOverwrite: true });
+conflictOverwriteBtn.addEventListener('click', async () => {
+  setConflictButtonsDisabled(true);
+  try {
+    noteMutationSeq += 1;
+    await flushSaveNote({ forceOverwrite: true });
+  } finally {
+    setConflictButtonsDisabled(false);
+  }
 });
 
 attachBtn.addEventListener('click', async () => {
