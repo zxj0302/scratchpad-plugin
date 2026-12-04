@@ -559,7 +559,7 @@ const TOOLS = [
 const server = new Server(
   {
     name: 'scratchpad',
-    version: '1.0.1',
+    version: '1.0.2',
   },
   {
     capabilities: {

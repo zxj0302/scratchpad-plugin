@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
+import { mergeConflictingTexts } from '../shared/merge.mjs';
 
 interface ClipItem {
   id: string;
@@ -63,7 +64,11 @@ const STRINGS = {
     conflict: '有外部更新',
     conflictBannerText: '草稿纸已在其他对话更新，请选择处理方式',
     loadLatest: '载入最新',
+    mergeBoth: '合并两份',
     overwrite: '覆盖保存',
+    merged: '已合并',
+    mergeLocalLabel: '当前窗口',
+    mergeRemoteLabel: '其他对话',
     attach: '附给对话',
     attachTitle: '将选中内容或全文附加为下条消息上下文',
     copy: '复制',
@@ -134,7 +139,11 @@ const STRINGS = {
     conflict: 'Updated elsewhere',
     conflictBannerText: 'Updated in another conversation',
     loadLatest: 'Load latest',
+    mergeBoth: 'Merge both',
     overwrite: 'Overwrite',
+    merged: 'Merged',
+    mergeLocalLabel: 'This view',
+    mergeRemoteLabel: 'Other view',
     attach: 'Attach',
     attachTitle: 'Attach selected text or full note as next-message context',
     copy: 'Copy',
@@ -192,6 +201,7 @@ type StatusKey =
   | 'connectFailed'
   | 'synced'
   | 'conflict'
+  | 'merged'
   | 'attached'
   | 'attachFailed'
   | 'sent'
@@ -229,6 +239,7 @@ const undoBtn = document.getElementById('undo-btn') as HTMLButtonElement;
 const conflictBanner = document.getElementById('conflict-banner') as HTMLDivElement;
 const conflictBannerText = document.getElementById('conflict-banner-text') as HTMLSpanElement;
 const conflictLoadBtn = document.getElementById('conflict-load-btn') as HTMLButtonElement;
+const conflictMergeBtn = document.getElementById('conflict-merge-btn') as HTMLButtonElement;
 const conflictOverwriteBtn = document.getElementById('conflict-overwrite-btn') as HTMLButtonElement;
 const refreshBtn = document.getElementById('refresh-btn') as HTMLButtonElement;
 const attachBtn = document.getElementById('attach-btn') as HTMLButtonElement;
@@ -254,7 +265,8 @@ const cancelClipBtn = document.getElementById('cancel-clip-btn') as HTMLButtonEl
 const saveClipBtn = document.getElementById('save-clip-btn') as HTMLButtonElement;
 const clipsList = document.getElementById('clips-list') as HTMLDivElement;
 
-const app = new App({ name: 'Scratchpad', version: '1.0.1' }, {});
+const app = new App({ name: 'Scratchpad', version: '1.0.2' }, {});
+clearBtn.disabled = true;
 
 let isConnected = false;
 let isComposing = false;
@@ -284,6 +296,7 @@ let lastPointerSyncAt = 0;
 
 const SYNC_POLL_INTERVAL_MS = 2000;
 const POINTER_SYNC_THROTTLE_MS = 400;
+const SAVE_DEBOUNCE_MS = 150;
 
 let canAttachContext = false;
 let canSendMessage = false;
@@ -315,6 +328,7 @@ function applyLocaleStrings() {
   undoBtn.textContent = s.undo;
   conflictBannerText.textContent = s.conflictBannerText;
   conflictLoadBtn.textContent = s.loadLatest;
+  conflictMergeBtn.textContent = s.mergeBoth;
   conflictOverwriteBtn.textContent = s.overwrite;
   refreshBtn.title = s.refreshTitle;
   refreshBtn.setAttribute('aria-label', s.refreshAria);
@@ -439,6 +453,11 @@ function isViewActive(): boolean {
   return !document.hidden && isShellIntersecting && isShellSized;
 }
 
+function unlockPadEditing() {
+  pad.readOnly = false;
+  clearBtn.disabled = false;
+}
+
 function clearConflictState() {
   hasNoteConflict = false;
   conflictBanner.hidden = true;
@@ -541,6 +560,7 @@ async function runLoadFromServer(options?: {
 
     hasAuthoritativeServerLoad = true;
     initialHydrated = true;
+    unlockPadEditing();
 
     if (noteMutationSeq === startNoteSeq && !saving) {
       if (data.noteUnchanged) {
@@ -559,7 +579,11 @@ async function runLoadFromServer(options?: {
           ) {
             applyNoteState(data);
           }
-        } else if (dirty && noteChanged && data.content !== pad.value) {
+        } else if (
+          dirty &&
+          (noteChanged || lastNoteRevision === null) &&
+          data.content !== pad.value
+        ) {
           showConflictState();
         }
       }
@@ -626,6 +650,10 @@ async function runNoteSaveLoop(initialForceOverwrite = false): Promise<boolean> 
         return true;
       }
 
+      if (!forceOverwrite && !hasAuthoritativeServerLoad) {
+        void loadFromServer({ force: true });
+        return false;
+      }
       if (!hasNoteConflict) {
         setStatus('saving', 'saving');
       }
@@ -770,10 +798,13 @@ function scheduleSave() {
     if (!isComposing && !hasNoteConflict) {
       void flushSaveNote();
     }
-  }, 350);
+  }, SAVE_DEBOUNCE_MS);
 }
 
 function insertIntoPad(snippet: string) {
+  if (!hasAuthoritativeServerLoad) {
+    return;
+  }
   clearUndoSnapshot();
   const start = pad.selectionStart ?? pad.value.length;
   const end = pad.selectionEnd ?? pad.value.length;
@@ -1358,6 +1389,66 @@ conflictLoadBtn.addEventListener('click', () => {
   dirty = false;
   userEditedNote = false;
   void loadFromServer({ force: true, showFeedback: true });
+});
+
+conflictMergeBtn.addEventListener('click', async () => {
+  conflictLoadBtn.disabled = true;
+  conflictMergeBtn.disabled = true;
+  conflictOverwriteBtn.disabled = true;
+  try {
+    const result = await app.callServerTool({
+      name: 'app_load_note',
+      arguments: {},
+    });
+    const data = result.structuredContent as NoteAndClipsPayload | undefined;
+    if (result.isError || !data || typeof data.content !== 'string') {
+      setStatus('error', 'loadFailed', 1800);
+      return;
+    }
+
+    const localText = pad.value;
+    const remoteText = data.content;
+    if (localText === remoteText) {
+      applyNoteState(data);
+      setStatus('saved', 'merged', 1800);
+      return;
+    }
+
+    undoSnapshot = localText;
+    undoBtn.hidden = false;
+    const merged = mergeConflictingTexts(localText, remoteText, {
+      local: t().mergeLocalLabel,
+      remote: t().mergeRemoteLabel,
+    });
+
+    lastNoteRevision = data.noteRevision ?? lastNoteRevision;
+    lastUpdatedAt = data.updatedAt ?? lastUpdatedAt;
+    lastSavedContent = remoteText;
+    hasAuthoritativeServerLoad = true;
+    unlockPadEditing();
+
+    pad.value = merged;
+    noteMutationSeq += 1;
+    dirty = true;
+    userEditedNote = true;
+    clearConflictState();
+    updateCharCount();
+
+    const markerIdx = Math.max(0, merged.indexOf('<<<<<<<'));
+    pad.focus();
+    pad.setSelectionRange(markerIdx, markerIdx);
+
+    const ok = await flushSaveNote();
+    if (ok && !hasNoteConflict) {
+      setStatus('saved', 'merged', 1800);
+    }
+  } catch {
+    setStatus('error', 'loadFailed', 1800);
+  } finally {
+    conflictLoadBtn.disabled = false;
+    conflictMergeBtn.disabled = false;
+    conflictOverwriteBtn.disabled = false;
+  }
 });
 
 conflictOverwriteBtn.addEventListener('click', () => {

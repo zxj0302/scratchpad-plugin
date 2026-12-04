@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { mergeConflictingTexts } from '../src/shared/merge.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,8 +72,31 @@ async function runTests() {
     assert.ok(res1.contents[0].text.includes('refresh-btn'));
     assert.ok(res1.contents[0].text.includes('conflict-banner'));
     assert.ok(res1.contents[0].text.includes('conflict-load-btn'));
+    assert.ok(res1.contents[0].text.includes('conflict-merge-btn'));
     assert.ok(res1.contents[0].text.includes('conflict-overwrite-btn'));
+    assert.match(res1.contents[0].text, /<textarea\b[^>]*\bid=["']?pad\b[^>]*\breadonly\b/i);
     assert.ok(res1.contents[0].text.includes('knownNoteRevision'));
+
+    // Unit tests for lossless hunk merge helper
+    assert.equal(mergeConflictingTexts('same\nline', 'same\nline'), 'same\nline');
+    assert.equal(mergeConflictingTexts('   ', 'remote text'), 'remote text');
+    assert.equal(mergeConflictingTexts('local text', ''), 'local text');
+    assert.equal(
+      mergeConflictingTexts(
+        'line 1\nline 2 local\nline 3',
+        'line 1\nline 2 remote\nline 3',
+        { local: 'This view', remote: 'Other view' },
+      ),
+      [
+        'line 1',
+        '<<<<<<< This view',
+        'line 2 local',
+        '=======',
+        'line 2 remote',
+        '>>>>>>> Other view',
+        'line 3',
+      ].join('\n'),
+    );
 
     // Revision-based conditional loading & optimistic concurrency control
     const initialLoad = await client.callTool({ name: 'app_load_note', arguments: {} });
