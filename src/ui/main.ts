@@ -652,6 +652,7 @@ async function runNoteSaveLoop(initialForceOverwrite = false): Promise<boolean> 
     while (true) {
       const contentToSave = pad.value;
       if (!forceOverwrite && !dirty && contentToSave === lastSavedContent) {
+        saving = false;
         restoreBaseStatus();
         return true;
       }
@@ -698,6 +699,7 @@ async function runNoteSaveLoop(initialForceOverwrite = false): Promise<boolean> 
           userEditedNote = false;
           hasUserSavedNote = true;
           initialHydrated = true;
+          saving = false;
           restoreBaseStatus();
           return true;
         }
@@ -768,7 +770,7 @@ function runClipMutation(
         setStatus('error', 'notFound', 1800);
         return false;
       }
-      if (successKey && !hasNoteConflict) {
+      if (successKey && !hasNoteConflict && !dirty && !saving && clipOpsInFlight <= 1) {
         hadTransientStatus = true;
         setStatus('saved', successKey, 1500);
       }
